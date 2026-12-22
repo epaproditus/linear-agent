@@ -132,7 +132,7 @@ def test_native_gate_prompt_includes_hint(
 
     assert GATE_ISSUE_HINT in msg
     assert "delegate_task" in msg
-    assert "recommendations for Abraham" in msg
+    assert "Summarize choices for Abraham" in msg
 
 
 def test_native_gate_prompted_includes_hint(

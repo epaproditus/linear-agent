@@ -7,7 +7,7 @@ requires-python = ">=3.11"
 license = {text = "MIT"}
 keywords = ["linear", "agent", "hermes", "ai", "automation"]
 authors = [
-    {name = "Epaphroditus", email = "hermes@epaphrodit.us"},
+    {name = "Epaphroditus"},
 ]
 
 dependencies = [
@@ -36,3 +36,7 @@ where = ["."]
 dev = [
     "pytest>=9.1.1",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

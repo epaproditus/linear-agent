@@ -1,204 +1,80 @@
 # Linear AI Agent
 
-Hermes-powered autonomous agent for Linear. Integrates with Linear's Agent Session API so you can @-mention the agent in issues, delegate tasks to it, and have it respond with typed activities.
+**Status:** early prototype (2026). Not actively maintained.
 
-## Architecture
+A self-hosted FastAPI service that connects a Linear workspace to a local LLM backend ("Hermes"). Mention the agent or delegate an issue, and it runs on the issue, emits progress as Linear agent activities, and posts a response.
 
+## What it does
+
+- Receives Linear webhooks on `POST /linear/webhook` and `/webhook/linear` (port 8660) and `/health`.
+- Verifies webhooks with HMAC-SHA256, an optional IP allowlist, and an optional team allowlist; ignores its own comments/activities to avoid loops.
+- Runs Linear Agent Session and Activity flows: acknowledges quickly, emits thought/action/response activities, and posts the result back to the issue.
+- Async `LinearClient` for GraphQL; Hermes API client for reasoning; OAuth token preferred over API key when both are set.
+- Native mode (`HERMES_NATIVE_MODE=1`): one Hermes session per Linear session, todo-to-plan projection, and delta context.
+- Injects issue/project context, workspace guidance, sibling project issues, blocker relations (`LINEAR_DEFER_ON_BLOCKERS`), threaded-comment deltas and watermarks, and truncated conversation summaries.
+- Role prompts: Architect (decompose/plan) or Worker (implement), selectable with `AGENT_ROLE`, loaded from `architect_prompt.txt` / `worker_prompt.txt`.
+- Sliding-window webhook rate limiting, activity timeouts, LLM retry/backoff, and systemd user unit examples.
+
+## Requirements
+
+- Python 3.11+
+- A Linear workspace with an OAuth app / API key and webhook access
+- A running Hermes API-compatible LLM endpoint (default `http://127.0.0.1:8642/v1`)
+
+## Configuration
+
+Copy `.env.example` to `.env` and fill in values. Never commit `.env` or real credentials.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `LINEAR_API_KEY` | empty | Linear personal API key |
+| `LINEAR_OAUTH_TOKEN` | empty | Linear OAuth token; preferred over API key for Agent Session/Activity APIs |
+| `LINEAR_WEBHOOK_SECRET` | empty | HMAC-SHA256 signing secret from Linear webhook settings |
+| `LINEAR_AGENT_BOT_NAME` | `Hermes` | Agent display name; used for self-loop prevention |
+| `LINEAR_AGENT_USER_ID` | empty | Agent's Linear user UUID, if known |
+| `LINEAR_TEAM_IDS` / `ALLOWED_TEAM_IDS` | empty | Comma-separated team allowlist |
+| `LINEAR_ENFORCE_IP_ALLOWLIST` | `true` | Restrict webhook senders to known Linear IPs |
+| `ALLOWED_IPS` | empty | Extra comma-separated IP allowlist |
+| `HERMES_API_URL` | `http://127.0.0.1:8642/v1` | Hermes API endpoint |
+| `HERMES_API_KEY` | empty | Hermes API key |
+| `HERMES_MODEL` | `hermes-agent` | Model name sent to Hermes |
+| `AGENT_WORKDIR` | `~/linear-agent/workspace` | Working directory for Hermes tools |
+| `AGENT_ROLE` | `architect` | `architect`, `worker`, or `legacy` |
+| `HERMES_NATIVE_MODE` | `false` | One Hermes session per Linear session |
+| `LINEAR_DEFER_ON_BLOCKERS` | `true` | Defer work while blocking issues remain open |
+
+## Development and tests
+
+```bash
+uv sync --dev
+uv run pytest -q
 ```
-Linear Webhook ──POST──► FastAPI (port 8660)
-                              │
-                     ┌───────┴───────┐
-                     │  HMAC verify   │
-                     │  IP allowlist  │
-                     └───────┬───────┘
-                             │
-                     ┌───────┴───────┐
-                     │  Event Router │
-                     └───────┬───────┘
-                             │
-         ┌───────────────────┼───────────────────┐
-         │                   │                   │
-  AgentSessionEvent      Comment            Issue
-  (created/prompted)   (@mention)      (assign/delegate)
-         │                   │                   │
-         └───────────────────┼───────────────────┘
-                             │
-                     ┌───────┴───────┐
-                     │ TaskProcessor  │
-                     │  (asyncio)     │
-                     └───────┬───────┘
-                             │
-              ┌──────────────┼──────────────┐
-              │              │              │
-        Linear GraphQL  Hermes API    CodingBridge
-        (comments,     (LLM reasoning)  (Claude/Codex)
-         updates,
-         activities)
 
-```
+The test suite covers webhook gate/finalization logic, Hermes native mode and todo/plan mapping, issue relations and blocker deferral, PR URL extraction, project/guidance prompt context, prompted-turn context resolution, and threaded comment deduplication. It does not call Linear or a live LLM.
 
-### Components
+Run locally:
 
-| Component | Description |
-|-----------|-------------|
-| **FastAPI app** (`linear_agent.py`) | Webhook receiver on port 8660. Handles HMAC verification, IP allowlist, event routing |
-| **LinearClient** | Async GraphQL client for Linear API. Issues, comments, workflow states, agent activities |
-| **TaskProcessor** | Orchestrates task execution. Fetches issue details, runs LLM reasoning, emits activities |
-| **CodingBridge** | Optional: delegates coding tasks to Claude Code or Codex CLI |
-| **AgentWebhookHandler** | Routes webhook events. Deduplication, self-loop prevention, team allowlist |
-
-### Event Flow
-
-1. **AgentSessionEvent (created)**: User @-mentions agent or delegates an issue. Agent acknowledges within 10s (via external URL update), fetches issue, runs LLM, emits response activity
-2. **AgentSessionEvent (prompted)**: Follow-up message in an existing agent session. Agent reconstructs conversation from previous activities, runs LLM, responds
-3. **Comment (create)**: Direct @mention in an issue comment. Creates a proactive agent session, then processes normally
-4. **Issue (update)**: Assignment or delegation to the agent. Creates agent session and begins work
-
-## Subagent Integration (PLY-35)
-
-When the agent detects a **coding task**, it delegates to a subagent (Claude Code or Codex CLI) instead of using LLM reasoning. Detection is based on issue labels, title keywords, and description keywords.
-
-### Detection Heuristics
-
-| Trigger | Example | Routes to |
-|---------|---------|-----------|
-| Label is Bug/Feature/Enhancement/Development | `Bug` label | CodingBridge |
-| 2+ coding keywords in title+description | "Implement login API" | CodingBridge |
-| 1 coding keyword in title | "Fix bug" | CodingBridge |
-| CODING_AGENT=none | — | Always LLM |
-| No matches | "Write documentation" | Always LLM |
-
-### Delegation Flow
-
-1. **Child issue created** — A linked sub-issue `[Subagent] <title>` is created in Linear to track the subagent's work
-2. **Context assembled** — Issue title, description, labels, and the user's message are bundled as custom instructions
-3. **Subagent spawned** — The coding CLI runs with the full task context
-4. **Result posted** — Output is added as a comment on the parent issue
-5. **Review-before-merge** — Parent issue moves to "In Review" state automatically
-6. **Child issue updated** — Sub-issue reflects the completion or failure status
-
-### Subagent Types
-
-| Backend | CLI Command | Install |
-|---------|-------------|---------|
-| `claude` (default) | `claude --print "prompt"` | `npm install -g @anthropic/claude-code` |
-| `codex` | `codex exec "prompt"` | `npm install -g @openai/codex` |
-| `all` | Both (parallel) | Both above |
-
-Set `CODING_AGENT=all` to run both Claude Code and Codex CLI in parallel. Results from both are collected independently and reported.
-
-### Features Implemented
-
-- **Parallel subagent execution** (`CodingBridge.run_parallel`) — Run multiple coding agents simultaneously
-- **Custom subagent instructions** — User's message is passed verbatim as custom instructions to the subagent
-- **Review-before-merge** — Issues auto-transition to "In Review" after subagent completes
-- **Child issue tracking** — Each subagent delegation creates a tracked sub-issue in Linear
-
-### Activity Types
-
-The agent emits typed activities to the session for transparency:
-
-- **thought** (ephemeral): Thinking indicator, updates every 10s during LLM processing
-- **action** (ephemeral): Tool calls (e.g. "Searching files...", "Running shell command...")
-- **response** (persistent): Final response with results
-- **error** (persistent): Error message if something fails
-- **elicitation**: Request for clarification or auth (not currently used by default)
-
-## Repository Structure
-
-```
-/home/abe/linear-agent/
-├── linear_agent.py              # Main application (1875 lines)
-├── pyproject.toml               # Project metadata & dependencies
-├── requirements.txt             # Python dependencies (legacy)
-├── .env.example                 # Configuration template
-├── .gitignore
-├── linear-agent-user.service    # systemd user unit
-├── bin/
-│   ├── linear-agent-wrapper.sh  # Wrapper with systemd-notify watchdog
-│   └── update-service.sh        # Install/update systemd unit
-└── reports/                     # Analysis reports
+```bash
+uv run uvicorn linear_agent:app --host 127.0.0.1 --port 8660
 ```
 
 ## Deployment
 
-The agent runs as a systemd **user** service — no root required.
+The repository includes generic systemd user units (`linear-agent-user.service`, `linear-worker-user.service`) and helper scripts in `bin/`. Paths use systemd's `%h` home placeholder and an environment file at `~/linear-agent/.env` (or edit the unit to match your layout).
 
-```bash
-# Install/update the service
-bash ~/linear-agent/bin/update-service.sh
+## Architecture
 
-# Or manually:
-cp linear-agent-user.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user restart linear-agent
-
-# Check status
-systemctl --user status linear-agent
-
-# View logs
-journalctl --user -u linear-agent -f
+```
+Linear webhook -> FastAPI (HMAC verify, IP allowlist, rate limit)
+  -> AgentWebhookHandler (dedupe, self-loop guard, team filter)
+  -> LinearClient (GraphQL) / Hermes API (LLM)
+  -> TaskProcessor (context, plan, activities, retries, keepalive)
+  -> Linear Agent Session activities and replies
 ```
 
-### Port
+## Known limitations and security notes
 
-| Agent | Port |
-|-------|------|
-| Linear Agent | 8660 |
-| Plane Agent | 8648 |
-| Hermes API Server | 8642 |
-
-## Configuration
-
-Copy `.env.example` to `.env` and set required values:
-
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `LINEAR_API_KEY` | Yes | OAuth token for Linear GraphQL API |
-| `LINEAR_WEBHOOK_SECRET` | Yes | HMAC shared secret for webhook verification |
-| `HERMES_API_KEY` | Yes | API key for Hermes LLM backend |
-| `LINEAR_AGENT_BOT_NAME` | No | Bot display name (default: "Hermes") |
-| `LINEAR_AGENT_USER_ID` | No | Auto-detected; set to prevent self-loop |
-| `LINEAR_TEAM_IDS` | No | Comma-separated team allowlist |
-| `LINEAR_ENFORCE_IP_ALLOWLIST` | No | Disable behind reverse proxy (default: true) |
-| `HERMES_API_URL` | No | LLM endpoint (default: http://127.0.0.1:8642/v1) |
-| `HERMES_MODEL` | No | Model name (default: hermes-agent) |
-| `CODING_AGENT` | No | Backend: claude, codex, all, or none (default: claude) |
-
-## Security
-
-- **HMAC-SHA256**: Every webhook is verified against a shared secret
-- **IP Allowlist**: Only known Linear webhook IPs accepted (optional, disabled behind reverse proxy)
-- **Team Allowlist**: Restrict which teams the agent can act on
-- **Self-loop Prevention**: Agent ignores its own comments and activities
-- **No API keys in prompts**: Environment variables referenced, never interpolated into LLM context
-
-## Development
-
-```bash
-# Create virtual environment
-uv venv .venv
-source .venv/bin/activate
-
-# Install dependencies
-uv pip install -r requirements.txt
-
-# Run locally
-uvicorn linear_agent:app --host 0.0.0.0 --port 8660 --reload
-
-# Run with wrapper (systemd-notify watchdog)
-bash bin/linear-agent-wrapper.sh
-```
-
-## Related
-
-- [Hermes Agent](https://hermes-agent.nousresearch.com) — The AI agent framework powering this
-- [Linear Agent Session API](https://developers.linear.app/docs/agent/agent-sessions) — Linear's agent integration docs
-- [Plane Agent](https://plane.epaphrodit.us) — Companion project management agent
-
-### Internal docs
-
-- [Architecture and session learnings](docs/linear-agent-architecture-and-learnings.md) — redesign narrative, PLY-112 analysis, deploy checklist
-- [Hermes-native mode](docs/hermes-native-mode.md) — flag-gated thin adapter
-- [PLY-78 project context](docs/PLY-78-project-context-injection.md) — what reaches the LLM
-- [Linear status comment (paste-ready)](docs/linear-activity-status-2026-06-30.md) — post on an issue or agent thread
+- The application is a single ~4,000-line module (`linear_agent.py`); splitting it into packages would be the next refactor.
+- The agent prompt tells the model that `LINEAR_API_KEY` is available in its environment for Linear GraphQL calls (the literal value is not interpolated). Run the Hermes environment with appropriate isolation and review prompts before exposing this service to untrusted issue content.
+- `.env.example` contains placeholders only; all real credentials belong in an untracked `.env` or a secret manager.
+- The earlier subagent/CodingBridge delegation described in older notes is not implemented in the current code.
