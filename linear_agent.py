@@ -4,8 +4,7 @@ Linear AI Agent — Hermes-powered autonomous agent for Linear.
 
 Integrates with Linear's Agent Session API so you can @-mention this agent
 in issues, delegate tasks to it, and have it respond with typed activities
-(thought → action → response), update issues, add comments, and even
-delegate coding tasks to Claude Code / Codex CLI.
+(thought → action → response), update issues, and add comments.
 
 Architecture
 ────────────

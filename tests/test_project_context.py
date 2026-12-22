@@ -6,6 +6,7 @@ import re
 
 import pytest
 
+import linear_agent
 from linear_agent import (
     AgentSession,
     PROJECT_CONTEXT_MAX_LEN,
@@ -117,8 +118,10 @@ def test_format_guidance_block() -> None:
 
 
 def test_build_llm_prompt_includes_rich_project_and_guidance(
-    processor: TaskProcessor, sample_session: AgentSession
+    processor: TaskProcessor, sample_session: AgentSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Exercise the Hermes prompt path without a role prompt override.
+    monkeypatch.setattr(linear_agent, "ARCHITECT_PROMPT", "")
     issue = {
         "identifier": "PLY-78",
         "title": "Determine how much project context is injected",

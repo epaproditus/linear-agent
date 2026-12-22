@@ -2,7 +2,8 @@
 set -e
 
 PORT=8660
-APP="/home/abe/linear-agent/.venv/bin/uvicorn"
+REPO_DIR="${HOME}/linear-agent"
+APP="${REPO_DIR}/.venv/bin/uvicorn"
 APP_ARGS="linear_agent:app --host 0.0.0.0 --port $PORT --log-level info"
 HEALTH_URL="http://127.0.0.1:$PORT/health"
 
@@ -14,7 +15,7 @@ for i in $(seq 1 30); do
     sleep 2
 done
 
-cd /home/abe/linear-agent
+cd "${REPO_DIR}"
 
 $APP $APP_ARGS &
 PID=$!
